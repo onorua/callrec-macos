@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Source for AppIcon.icns. Regenerate:
+       rsvg-convert -w 1024 AppIcon.svg -o icon.png && python3 -c "from PIL import Image; Image.open('icon.png').save('AppIcon.icns')" -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ff6a5c"/>
+      <stop offset="1" stop-color="#c81e2b"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <g fill="none" stroke="#fff" stroke-width="44" stroke-linecap="round">
+    <rect x="422" y="250" width="180" height="330" rx="90" fill="#fff" stroke="none"/>
+    <path d="M342 480 v10 a170 170 0 0 0 340 0 v-10"/>
+    <path d="M512 660 v100 M412 770 h200"/>
+  </g>
+</svg>

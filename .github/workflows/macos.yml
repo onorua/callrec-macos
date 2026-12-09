@@ -1,0 +1,18 @@
+name: macOS
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build --parallel 3
+      - run: codesign --force --sign - build/CallRec.app
+      - run: ctest --test-dir build --output-on-failure
+      - run: ./package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CallRec-macOS
+          path: dist/CallRec-macOS-*
+          if-no-files-found: error
+          compression-level: 0

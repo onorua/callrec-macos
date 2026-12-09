@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>CallRec</string>
+<key>CFBundleIdentifier</key><string>com.onorua.callrec</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
+<key>CFBundleName</key><string>CallRec</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>LSMinimumSystemVersion</key><string>15.0</string>
+<key>NSMicrophoneUsageDescription</key><string>CallRec records your microphone on the local channel of detected calls.</string>
+<key>NSScreenCaptureUsageDescription</key><string>CallRec checks browser window titles and captures the calling app’s audio. It does not save video.</string>
+<key>NSAudioCaptureUsageDescription</key><string>CallRec records the calling app’s playback on the remote channel.</string>
+</dict></plist>
