@@ -5,11 +5,27 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCALLREC_TEST_INFERENCE=ON
       - run: cmake --build build --parallel 3
-      - run: codesign --force --sign - build/CallRec.app
-      - run: ctest --test-dir build --output-on-failure
+      - run: |
+          codesign --force --sign - build/CallRec.app/Contents/Helpers/CallRecModels
+          codesign --force --sign - build/CallRec.app
+      - run: ctest --test-dir build --output-on-failure -E local-whisper
+      - name: Verify upgrade replaces the old model-bearing bundle
+        run: |
+          app="$RUNNER_TEMP/upgrade/CallRec.app"
+          mkdir -p "$app/Contents/Resources"
+          touch "$app/Contents/Resources/ggml-large-v3-turbo-q8_0.bin"
+          /bin/sh cmake/install-bundle.sh build/CallRec.app "$app"
+          test ! -e "$app/Contents/Resources/ggml-large-v3-turbo-q8_0.bin"
+          codesign --verify --deep --strict "$app"
       - run: ./package.sh
+      - name: Provision and test offline inference outside the packaged app
+        run: |
+          export CALLREC_MODEL_DIR="$RUNNER_TEMP/callrec-models"
+          build/CallRec.app/Contents/MacOS/CallRec install-models whisper
+          build/CallRec.app/Contents/MacOS/CallRec install-models community-1
+          ctest --test-dir build --output-on-failure -R local-whisper
       - uses: actions/upload-artifact@v4
         with:
           name: CallRec-macOS

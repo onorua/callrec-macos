@@ -1,4 +1,4 @@
-"""Exercise the bundled transcribe command without requesting capture permissions."""
+"""Exercise both local transcription modes with explicitly provisioned models."""
 import array
 import pathlib
 import re
@@ -49,6 +49,13 @@ with tempfile.TemporaryDirectory() as directory:
     for label in ("Me", "Remote"):
         assert any(f"] {label}: " in line and "country" in line.lower() for line in lines), lines
 
+    # A genuine mic reply survives separate-channel decoding; the same phrase
+    # on the remote track several seconds earlier is not simultaneous echo.
+    subprocess.run([binary, "transcribe", "--community-1", str(turns)], check=True)
+    attributed = turns.with_suffix(".txt").read_text()
+    assert re.search(r"Remote 1: .*country", attributed, re.I), attributed
+    assert re.search(r"Me: .*country", attributed, re.I), attributed
+
     # Speaker leakage: the same words also reach the mic 18 ms later.
     # They must appear once, as one Remote turn, not as duplicate mic text.
     bleed = pathlib.Path(directory, "speaker-echo.wav")
@@ -61,6 +68,13 @@ with tempfile.TemporaryDirectory() as directory:
     subprocess.run([binary, "transcribe", str(bleed)], check=True)
     labeled = bleed.with_suffix(".txt").read_text().splitlines()
     assert len(labeled) == 1 and "] Remote: " in labeled[0] and "country" in labeled[0].lower(), labeled
+
+    # The same echo fixture, now through the real Core ML remote-only diarizer
+    # and separate-channel Whisper. A second copy of the remote text is a failure.
+    subprocess.run([binary, "transcribe", "--community-1", str(bleed)], check=True)
+    identified = bleed.with_suffix(".txt").read_text()
+    assert "Remote 1:" in identified and "Me:" not in identified, identified
+    assert "country" in identified.lower(), identified
 
     audio.write_bytes(b"not a WAV")
     assert subprocess.run([binary, "transcribe", str(audio)]).returncode != 0

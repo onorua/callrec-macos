@@ -3,11 +3,18 @@
 set -eu
 cd "$(dirname "$0")"
 app=${1:-build/CallRec.app}
-codesign --verify --strict "$app"
-test -s "$app/Contents/Resources/ggml-large-v3-turbo-q8_0.bin"
-test -s "$app/Contents/Resources/ggml-silero-v5.1.2.bin"
+codesign --verify --deep --strict "$app"
+test -x "$app/Contents/Helpers/CallRecModels"
+if [ -n "$(find "$app" \( -name '*.bin' -o -name '*.mlmodel*' -o -name '*.safetensors' \) -print)" ]; then
+    echo 'Refusing to package model weights in CallRec.app' >&2; exit 1
+fi
 test -s "$app/Contents/Resources/AppIcon.icns"
-archs=$(lipo -archs "$app/Contents/MacOS/CallRec" | tr ' ' '-')
+for manifest in whisper-v1.txt community-1-v1.txt; do
+    cmp "resources/$manifest" "$app/Contents/Resources/$manifest"
+done
+slices=$(lipo -archs "$app/Contents/MacOS/CallRec")
+for arch in $slices; do lipo "$app/Contents/Helpers/CallRecModels" -verify_arch "$arch"; done
+archs=$(printf '%s' "$slices" | tr ' ' '-')
 name="CallRec-macOS-$archs.dmg"
 mkdir -p dist
 work=$(mktemp -d dist/.package.XXXXXX)

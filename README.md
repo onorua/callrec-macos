@@ -1,10 +1,10 @@
 # CallRec for macOS
 
-CallRec is a native macOS app, controlled from a menu-bar icon, that detects calls, records both sides, and writes a local Whisper transcript after each call. It does not upload audio, save video, or require a virtual audio driver.
+CallRec is a native macOS app, controlled from a menu-bar icon, that detects calls, records both sides, and can write a local Whisper transcript after each call. It does not upload audio, save video, or require a virtual audio driver.
 
 ## Install from a disk image
 
-On macOS 15 or later, open the DMG for your Mac (`arm64` means Apple Silicon). Drag **CallRec** to **Applications**, eject the disk image, and launch the installed app. The image includes Whisper and its model; you do not need build tools.
+On macOS 15 or later, open the DMG for your Mac (`arm64` means Apple Silicon). Drag **CallRec** to **Applications**, eject the disk image, and launch the installed app. The image includes the inference engines, not model weights. Recording works immediately without a model or network connection. You do not need build tools.
 
 The development build is ad-hoc signed, not notarized. If macOS blocks it, check the source and checksum before using **System Settings → Privacy & Security → Open Anyway**. Then click the microphone icon in the menu bar and choose **Enable monitoring**.
 
@@ -16,7 +16,25 @@ Use macOS 15 or later, Xcode 16 Command Line Tools or newer (`xcode-select --ins
 ./install.sh
 ```
 
-The installer builds and opens `~/Applications/CallRec.app`. The first build downloads whisper.cpp, SpeexDSP, multilingual Whisper large-v3-turbo (8-bit, 874 MB), and Silero voice activity detection (0.9 MB). CMake verifies their SHA-256 hashes. The app bundles both models; recording and transcription need no network, Python, ffmpeg, or Whisper CLI.
+The installer uses CMake and Swift Package Manager to build whisper.cpp (Metal), SpeexDSP, and a native [SpeakerKit](https://github.com/argmaxinc/argmax-oss-swift/tree/v1.1.1#speakerkit) helper. It installs a fresh signed bundle in `~/Applications/CallRec.app`. Neither the source build nor the DMG downloads inference weights.
+
+## Set up transcription
+
+Choose **Install transcription models (875 MB)** in the menu to download Whisper large-v3-turbo Q8 and Silero. For numbered remote speakers, also choose **Install Community-1 models (11 MB)** and enable **Identify remote speakers (Community-1)**. These downloads are explicit; recording, transcription, and diarization do not fetch models or send audio. No Python or ffmpeg is required.
+
+CallRec verifies each file against its pinned SHA-256 before publishing a complete model set in `~/Library/Application Support/CallRec/Models/`. A failed install leaves any installed set in place. App updates do not replace this folder. To reclaim space, quit and delete it; recordings stay intact.
+
+For offline import, pass a source directory containing the manifest’s filenames and subdirectories. For Whisper, an old CallRec bundle’s `Contents/Resources` works; import before replacing it or use the old mounted DMG. For Community-1, use the [SpeakerKit Core ML snapshot](https://huggingface.co/argmaxinc/speakerkit-coreml/tree/556fc52a13327837688f02289457cded017802e9), **not** the Python/Torch snapshot. See `resources/whisper-v1.txt` and `resources/community-1-v1.txt` for exact revisions and files. The Core ML weights are attributed to Argmax and pyannote under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+```sh
+app="$HOME/Applications/CallRec.app/Contents/MacOS/CallRec" # or /Applications/CallRec.app/Contents/MacOS/CallRec
+"$app" install-models whisper /path/to/old/CallRec.app/Contents/Resources
+"$app" install-models community-1 /path/to/speakerkit-coreml
+```
+
+Omit the source directory to download. Without installed models the WAV stays on disk. After setup, choose **Transcribe recording…** to process it. A successful retry atomically replaces the adjacent `.txt`; an error preserves the previous transcript.
+
+## Record a call
 
 1. Click the menu-bar microphone icon and choose **Enable monitoring**. In **System Settings → Privacy & Security**, allow **Screen & System Audio Recording** and **Microphone**. Reopen CallRec if macOS asks. CallRec has no window: the menu-bar icon holds all controls, and the Dock icon only opens the recordings folder. If the menu-bar icon is missing, check that CallRec is running (it appears in the Dock) and that the menu bar has room; on a notched display macOS hides status items that do not fit.
 2. Inform participants and obtain consent before recording. The local menu-bar indicator does **not** notify other participants.
@@ -49,16 +67,20 @@ Files live in `~/Recordings/calls/`, named by local start time, app, and a colli
 
 CallRec uses AVFAudio to convert both streams to 16 kHz PCM and places them by presentation timestamp in a stereo WAV (3.84 MB/min). Headphones reduce remote audio leaking into your microphone. This port does not use Linux's Ogg/Opus encoder, PipeWire configuration, or hook runner.
 
-Whisper transcribes the original stereo mix once, so it hears the whole conversation. To label the resulting text, CallRec measures speech activity on the two tracks separately. It uses playback as a reference to reduce echo on the mic for this measurement only. Neither the WAV nor Whisper’s input changes.
+By default, Whisper transcribes the original stereo mix once, so it hears the whole conversation. To label the resulting text, CallRec measures speech activity on the two tracks separately. It uses playback as a reference to reduce echo on the mic for this measurement only. Neither the WAV nor Whisper’s input changes.
 
 **Me** means mic speech predominated; **Remote** means call-app playback predominated. **Unclear** means there was too little evidence for either side. Labels are estimates, not voice identification. Simultaneous speech may be missing from the mixed transcript.
 
-Consecutive phrases from the same side form one paragraph. A speaker change or a pause longer than two seconds starts a new one. Times are approximate seconds from the start of the recording.
+With **Identify remote speakers** enabled, SpeakerKit runs Community‑1 once on the full right track, not on the mixed audio. Whisper decodes the mic (with echo suppression) and playback separately. Remote words get the exclusive speaker turn with the greatest time overlap. **Remote 1**, **Remote 2**, etc. identify voices within this recording only; unmatched words stay **Remote**. Mic speech stays **Me**. To suppress echo, CallRec drops a multiword mic phrase when at least 70% of its words also occur in order in nearby playback (within 1.5 seconds). This can hide a genuine repetition; single-word replies are kept. IDs persist across ASR chunks. Full-call diarization needs more memory on longer recordings, and timestamps and voice assignments remain estimates.
+
+Consecutive phrases from the same speaker form one paragraph. A speaker change or a pause longer than two seconds starts a new one. Times are approximate seconds from the start of the recording.
 
 Silero filters non-speech from the mix. Whisper detects the conversation’s language and uses beam search (width 5) without prompting from previous text. Processing uses two-minute chunks to bound memory; words at chunk boundaries can be missed. Model output can contain mistakes. Transcription failures leave the WAV intact. To retry a **CallRec WAV** (this replaces its `.txt` on success):
 
 ```sh
 ~/Applications/CallRec.app/Contents/MacOS/CallRec transcribe "$HOME/Recordings/calls/example.wav"
+# Opt in per CLI invocation; the menu preference applies to GUI jobs only.
+~/Applications/CallRec.app/Contents/MacOS/CallRec transcribe --community-1 "$HOME/Recordings/calls/example.wav"
 ```
 
 If capture fails, CallRec keeps nonempty audio as `*.partial.wav` and skips transcription. Check the menu status or run `log stream --predicate 'process == "CallRec"'` for errors.
@@ -75,6 +97,6 @@ cmake --build build-test --parallel
 ctest --test-dir build-test --output-on-failure
 ```
 
-On macOS, tests cover detection, grace timing, timestamped stereo writes, partials, and actual inference on a speech fixture using the bundled model. The inference test needs Python 3 and does not request capture permissions. On Linux, CMake runs only the portable core tests.
+Portable tests cover detection, stereo placement, voice overlap matching and turn grouping. On macOS the default tests also check missing models, offline imports, hash failures, and replacement. To run the real inference fixture, configure with `-DCALLREC_TEST_INFERENCE=ON`, install both model sets with the built app, and run CTest. CI tests both modes after packaging the model-free DMG. `CALLREC_MODEL_DIR` overrides the model root for isolated tests. No inference test requests capture permissions.
 
-**Live smoke test on a Mac:** play music alone; no recording should start. Then make a consented call using headphones. Speak on both sides, play audio in an unrelated app, and end the call. Check that the left channel contains your mic, the right contains only call-app playback, and the transcript contains speech from both sides. For browser calls, also switch tabs mid-call and confirm that recording continues.
+**Live smoke test on a Mac:** play music alone; no recording should start. Then make a consented call using headphones. Speak on both sides, play audio in an unrelated app, and end the call. Check that the left channel contains your mic, the right contains only call-app playback, and the transcript contains speech from both sides. For browser calls, also switch tabs mid-call and confirm that recording continues. Before releasing numbered labels, compare a consented call against CallScribe: two alternating remote speakers, mic echo, overlap, and one remote speaker returning after two minutes. Check for missing or duplicated words and stable labels; measure elapsed time and peak memory on the target Mac.

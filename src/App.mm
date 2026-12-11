@@ -1,8 +1,10 @@
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import "Capture.h"
 #include "Detection.hpp"
 #include "Speech.hpp"
+#import "Models.hpp"
 #include <sys/stat.h>
 #include <map>
 
@@ -22,13 +24,18 @@ static int status() {
 static NSURL *folder() {
     return [NSFileManager.defaultManager.homeDirectoryForCurrentUser URLByAppendingPathComponent:@"Recordings/calls" isDirectory:YES];
 }
-static NSString *transcribe(NSURL *file) {
-    NSURL *model = [NSBundle.mainBundle URLForResource:@"ggml-large-v3-turbo-q8_0" withExtension:@"bin"];
-    if (!model) return @"Missing Whisper large-v3-turbo model inside CallRec.app";
-    NSURL *vad = [NSBundle.mainBundle URLForResource:@"ggml-silero-v5.1.2" withExtension:@"bin"];
-    if (!vad) return @"Missing Silero voice activity model inside CallRec.app";
+static NSString *transcribe(NSURL *file, BOOL identify) {
+    if (![file.pathExtension.lowercaseString isEqual:@"wav"]) return @"Expected a CallRec WAV recording";
+    if ([file.lastPathComponent.lowercaseString hasSuffix:@".partial.wav"]) return @"Cannot transcribe an unfinished recording";
+    NSURL *dir = modelFolder(WhisperSet);
+    NSURL *model = [dir URLByAppendingPathComponent:@"ggml-large-v3-turbo-q8_0.bin"];
+    NSURL *vad = [dir URLByAppendingPathComponent:@"ggml-silero-v5.1.2.bin"];
+    if (![NSFileManager.defaultManager fileExistsAtPath:model.path] || ![NSFileManager.defaultManager fileExistsAtPath:vad.path])
+        return @"Install transcription models, then choose Transcribe recording…";
     try {
-        auto text = transcript(model.fileSystemRepresentation, vad.fileSystemRepresentation, file.fileSystemRepresentation);
+        callrec::Voices voices;
+        if (identify) { NSString *err = loadVoices(file, voices); if (err) return err; }
+        auto text = transcript(model.fileSystemRepresentation, vad.fileSystemRepresentation, file.fileSystemRepresentation, identify ? &voices : nullptr);
         NSString *string = [NSString stringWithUTF8String:text.c_str()];
         NSURL *out = [[file URLByDeletingPathExtension] URLByAppendingPathExtension:@"txt"];
         NSError *error = nil;
@@ -49,7 +56,7 @@ static NSString *transcribe(NSURL *file) {
     dispatch_queue_t _speech;
     NSSet<NSString *> *_active;
     NSUInteger _generation, _jobs;
-    BOOL _enabled, _looking, _quitting;
+    BOOL _enabled, _looking, _quitting, _installing;
 }
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     _sessions = [NSMutableDictionary dictionary]; _retry = [NSMutableDictionary dictionary];
@@ -60,6 +67,14 @@ static NSString *transcribe(NSURL *file) {
     _detail = [_item.menu addItemWithTitle:@"Monitoring off" action:nil keyEquivalent:@""];
     _toggle = [_item.menu addItemWithTitle:@"Enable monitoring" action:@selector(toggle:) keyEquivalent:@""];
     _toggle.target = self;
+    for (NSString *set in @[WhisperSet, CommunitySet]) {
+        NSString *title = [set isEqual:WhisperSet] ? @"Install transcription models (875 MB)" : @"Install Community-1 models (11 MB)";
+        NSMenuItem *entry = [_item.menu addItemWithTitle:title action:@selector(setup:) keyEquivalent:@""];
+        entry.target = self; entry.representedObject = set;
+    }
+    NSMenuItem *voices = [_item.menu addItemWithTitle:@"Identify remote speakers (Community-1)" action:@selector(toggleVoices:) keyEquivalent:@""];
+    voices.target = self; voices.state = [NSUserDefaults.standardUserDefaults boolForKey:@"community1"] ? NSControlStateValueOn : NSControlStateValueOff;
+    [_item.menu addItemWithTitle:@"Transcribe recording…" action:@selector(retryRecording:) keyEquivalent:@""].target = self;
     [_item.menu addItemWithTitle:@"Open recordings" action:@selector(openFolder:) keyEquivalent:@""].target = self;
     [_item.menu addItemWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"];
     [self refresh];
@@ -168,10 +183,38 @@ static NSString *transcribe(NSURL *file) {
     }];
     _sessions[key] = session; [session start]; [self message:[@"Recording: " stringByAppendingString:label]]; [self refresh];
 }
+- (void)setup:(NSMenuItem *)sender {
+    if (_installing) { [self message:@"Model installation already in progress"]; return; }
+    _installing = YES;
+    NSString *set = sender.representedObject;
+    [self message:[@"Downloading and verifying: " stringByAppendingString:set]];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool {
+        NSString *err = installModels(set, nil);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_installing = NO;
+            [self message:err ?: [@"Installed: " stringByAppendingString:set]]; [self checkQuit];
+        });
+    }});
+}
+- (void)toggleVoices:(NSMenuItem *)sender {
+    BOOL enable = sender.state != NSControlStateValueOn;
+    [NSUserDefaults.standardUserDefaults setBool:enable forKey:@"community1"];
+    sender.state = enable ? NSControlStateValueOn : NSControlStateValueOff;
+}
+- (void)retryRecording:(id)sender {
+    NSOpenPanel *panel = [NSOpenPanel openPanel]; panel.directoryURL = folder();
+    panel.allowedContentTypes = @[UTTypeWAV];
+    if ([panel runModal] == NSModalResponseOK) [self enqueue:panel.URL];
+}
 - (void)enqueue:(NSURL *)file {
+    if (![NSFileManager.defaultManager fileExistsAtPath:modelFolder(WhisperSet).path]) {
+        [self message:[NSString stringWithFormat:@"Saved %@ — install transcription models, then choose Transcribe recording…", file.lastPathComponent]];
+        return;
+    }
+    BOOL identify = [NSUserDefaults.standardUserDefaults boolForKey:@"community1"];
     ++_jobs; [self message:[@"Transcribing: " stringByAppendingString:file.lastPathComponent]];
     dispatch_async(_speech, ^{ @autoreleasepool {
-        NSString *err = transcribe(file);
+        NSString *err = transcribe(file, identify);
         dispatch_async(dispatch_get_main_queue(), ^{
             --self->_jobs;
             [self message:err ?: [@"Transcribed: " stringByAppendingString:file.lastPathComponent]];
@@ -180,12 +223,12 @@ static NSString *transcribe(NSURL *file) {
     }});
 }
 - (void)checkQuit {
-    if (_quitting && !_sessions.count && !_jobs) [NSApp replyToApplicationShouldTerminate:YES];
+    if (_quitting && !_sessions.count && !_jobs && !_installing) [NSApp replyToApplicationShouldTerminate:YES];
 }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
     _enabled = NO; _quitting = YES; ++_generation;
     for (Capture *s in _sessions.allValues) [s stop];
-    return (_sessions.count || _jobs) ? NSTerminateLater : NSTerminateNow;
+    return (_sessions.count || _jobs || _installing) ? NSTerminateLater : NSTerminateNow;
 }
 @end
 
@@ -193,13 +236,20 @@ int main(int argc, const char **argv) {
     @autoreleasepool {
         umask(0077);
         if (argc == 2 && !strcmp(argv[1], "status")) return status();
-        if (argc == 3 && !strcmp(argv[1], "transcribe")) {
-            NSString *error = transcribe([NSURL fileURLWithPath:@(argv[2])]);
+        if ((argc == 3 || argc == 4) && !strcmp(argv[1], "install-models")) {
+            NSString *set = !strcmp(argv[2], "whisper") ? WhisperSet : !strcmp(argv[2], "community-1") ? CommunitySet : nil;
+            if (!set) { fputs("Expected whisper or community-1\n", stderr); return 2; }
+            NSString *error = installModels(set, argc == 4 ? @(argv[3]) : nil);
+            if (error) fprintf(stderr, "%s\n", error.UTF8String);
+            return error ? 1 : 0;
+        }
+        if ((argc == 3 || (argc == 4 && !strcmp(argv[2], "--community-1"))) && !strcmp(argv[1], "transcribe")) {
+            NSString *error = transcribe([NSURL fileURLWithPath:@(argv[argc-1])], argc == 4);
             if (error) fprintf(stderr, "%s\n", error.UTF8String);
             return error ? 1 : 0;
         }
         if (argc > 1 && strncmp(argv[1], "-psn_", 5) != 0) {
-            fputs("Usage: CallRec [status | transcribe RECORDING.wav]\n", stderr); return 2;
+            fputs("Usage: CallRec [status | install-models {whisper|community-1} [SOURCE_DIR] | transcribe [--community-1] RECORDING.wav]\n", stderr); return 2;
         }
         [NSApplication sharedApplication];
         // A Dock app needs a main menu, otherwise Cmd-Q does nothing.

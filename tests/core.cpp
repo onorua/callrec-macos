@@ -1,6 +1,8 @@
 #include "Detection.hpp"
 #include "Wave.hpp"
 #include "TranscriptTurns.hpp"
+#include "Voices.hpp"
+#include "EchoWords.hpp"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -27,6 +29,21 @@ int main() {
                               "[124.0–126.0] Me: Interruption.\n"
                               "[125.0–128.0] Remote: Reply.\n"
                               "[131.0–132.0] Remote: After a pause.\n");
+
+    Voices voices{{{1, 2, 8}, {2, 4, 3}, {121, 122, 8}}, {}};
+    REQUIRE(voices.label(0, 1) == 0 && voices.label(1, 2) == 1);
+    REQUIRE(voices.label(1.9, 2.4) == 2); // choose greatest overlap, not first turn
+    REQUIRE(voices.label(5, 6) == 0 && voices.label(121, 122) == 1);
+    TranscriptTurns grouped;
+    grouped.append({1, 2, 1, "One", 1}); grouped.append({2, 3, 1, "Two", 2});
+    grouped.append({3, 4, 1, "Unknown"});
+    REQUIRE(grouped.finish() == "[001.0–002.0] Remote 1: One\n[002.0–003.0] Remote 2: Two\n[003.0–004.0] Remote: Unknown\n");
+
+    std::vector<Segment> playback{{1, 2, 1, "And so,"}, {2, 3, 1, "my fellow."}};
+    REQUIRE(repeatsPlayback({1, 3, 0, "and so my fellow…"}, playback));
+    REQUIRE(!repeatsPlayback({1, 3, 0, "my actual reply"}, playback));
+    REQUIRE(!repeatsPlayback({1, 3, 0, "so"}, playback));
+    REQUIRE(!repeatsPlayback({10, 12, 0, "and so"}, playback));
 
     char dir[] = "/tmp/callrec-test-XXXXXX";
     REQUIRE(mkdtemp(dir));

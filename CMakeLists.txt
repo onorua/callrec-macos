@@ -32,23 +32,34 @@ FetchContent_Declare(whisper_src
 FetchContent_MakeAvailable(whisper_src)
 include(cmake/SpeexEcho.cmake)
 
-set(model "${CMAKE_CURRENT_BINARY_DIR}/ggml-large-v3-turbo-q8_0.bin")
-file(DOWNLOAD https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q8_0.bin?download=true
-    "${model}" EXPECTED_HASH SHA256=317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1 TLS_VERIFY ON)
-set(vad "${CMAKE_CURRENT_BINARY_DIR}/ggml-silero-v5.1.2.bin")
-file(DOWNLOAD https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v5.1.2.bin?download=true
-    "${vad}" EXPECTED_HASH SHA256=29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf TLS_VERIFY ON)
-# Incremental builds can retain resources removed from the target.
-file(REMOVE "${CMAKE_CURRENT_BINARY_DIR}/CallRec.app/Contents/Resources/ggml-base.bin")
-set(resources "${model}" "${vad}" "${whisper_src_SOURCE_DIR}/LICENSE" "${speexdsp_SOURCE_DIR}/COPYING" resources/Whisper-LICENSE.txt resources/Silero-LICENSE.txt resources/AppIcon.icns)
+# Keep the helper native to the same architecture(s) as the recorder.
+set(helper "${CMAKE_CURRENT_BINARY_DIR}/CallRecModels")
+foreach(arch IN LISTS CMAKE_OSX_ARCHITECTURES)
+    list(APPEND swift_archs --arch "${arch}")
+endforeach()
+add_custom_command(OUTPUT "${helper}"
+    COMMAND /bin/sh "${CMAKE_CURRENT_SOURCE_DIR}/cmake/build-helper.sh" "${CMAKE_CURRENT_SOURCE_DIR}/speaker"
+        "${CMAKE_CURRENT_BINARY_DIR}/swift" "${helper}" ${swift_archs}
+    DEPENDS cmake/build-helper.sh speaker/Package.swift speaker/Package.resolved speaker/Sources/CallRecModels/Tool.swift VERBATIM)
+set_source_files_properties("${helper}" PROPERTIES MACOSX_PACKAGE_LOCATION Helpers)
+# Clean resources retained by incremental builds of the old bundle.
+foreach(old ggml-base.bin ggml-large-v3-turbo-q8_0.bin ggml-silero-v5.1.2.bin)
+    file(REMOVE "${CMAKE_CURRENT_BINARY_DIR}/CallRec.app/Contents/Resources/${old}")
+endforeach()
+set(resources "${whisper_src_SOURCE_DIR}/LICENSE" "${speexdsp_SOURCE_DIR}/COPYING" resources/Whisper-LICENSE.txt resources/Silero-LICENSE.txt resources/AppIcon.icns
+    resources/whisper-v1.txt resources/community-1-v1.txt resources/SpeakerKit-LICENSE.txt resources/SpeakerKit-NOTICES.txt resources/Community-1-NOTICE.txt)
 set_source_files_properties(${resources} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
-add_executable(CallRec MACOSX_BUNDLE src/App.mm src/Activity.mm src/Capture.mm src/Speech.cpp ${resources})
+add_executable(CallRec MACOSX_BUNDLE src/App.mm src/Activity.mm src/Capture.mm src/Speech.cpp src/Models.mm "${helper}" ${resources})
 set_target_properties(CallRec PROPERTIES MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/resources/Info.plist")
 target_compile_options(CallRec PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
 target_link_libraries(CallRec PRIVATE callrec-echo whisper "-framework AppKit" "-framework AVFoundation" "-framework AVFAudio"
-    "-framework CoreAudio" "-framework CoreMedia" "-framework CoreGraphics" "-framework ScreenCaptureKit" "-framework Foundation")
+    "-framework CoreAudio" "-framework CoreMedia" "-framework CoreGraphics" "-framework ScreenCaptureKit" "-framework Foundation" "-framework UniformTypeIdentifiers")
 if(BUILD_TESTING)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    add_test(NAME bundled-whisper COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/speech.py"
-        "$<TARGET_FILE:CallRec>" "${whisper_src_SOURCE_DIR}/samples/jfk.wav")
+    add_test(NAME model-setup COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/models.py" "$<TARGET_FILE:CallRec>")
+    option(CALLREC_TEST_INFERENCE "Test inference using explicitly installed models" OFF)
+    if(CALLREC_TEST_INFERENCE)
+        add_test(NAME local-whisper COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/speech.py"
+            "$<TARGET_FILE:CallRec>" "${whisper_src_SOURCE_DIR}/samples/jfk.wav")
+    endif()
 endif()

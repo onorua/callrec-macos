@@ -1,0 +1,4 @@
+Optional downloaded diarization weights: SpeakerKit Core ML, converted by Argmax from pyannote Community-1. CallRec does not modify or redistribute the weights.
+Converted models: https://huggingface.co/argmaxinc/speakerkit-coreml (CC BY 4.0)
+Original: https://huggingface.co/pyannote/speaker-diarization-community-1
+License: https://creativecommons.org/licenses/by/4.0/

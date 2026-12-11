@@ -1,5 +1,6 @@
 #include "Speech.hpp"
 #include "MicEcho.hpp"
+#include "EchoWords.hpp"
 #include "TranscriptTurns.hpp"
 #include "whisper.h"
 #include <algorithm>
@@ -49,7 +50,7 @@ int speaker(const Activity &activity, size_t begin, size_t end) {
 }
 }
 
-std::string transcript(const char *modelPath, const char *vadPath, const char *wavPath) {
+std::string transcript(const char *modelPath, const char *vadPath, const char *wavPath, callrec::Voices *voices) {
     std::ifstream in(wavPath, std::ios::binary);
     std::array<uint8_t, 44> h{};
     auto u32 = [&](int i) { uint32_t n; std::memcpy(&n, h.data() + i, 4); return n; };
@@ -59,10 +60,10 @@ std::string transcript(const char *modelPath, const char *vadPath, const char *w
         !u32(40) || u32(40) % 4) throw std::runtime_error("Expected a finalized CallRec stereo WAV");
     auto opts = whisper_context_default_params();
     std::unique_ptr<whisper_context, decltype(&whisper_free)> ctx(whisper_init_from_file_with_params(modelPath, opts), whisper_free);
-    if (!ctx) throw std::runtime_error("Could not load the bundled Whisper model");
+    if (!ctx) throw std::runtime_error("Could not load the installed Whisper model");
     std::unique_ptr<whisper_vad_context, decltype(&whisper_vad_free)> vad(
-        whisper_vad_init_from_file_with_params(vadPath, whisper_vad_default_context_params()), whisper_vad_free);
-    if (!vad) throw std::runtime_error("Could not load the bundled voice activity model");
+        voices ? nullptr : whisper_vad_init_from_file_with_params(vadPath, whisper_vad_default_context_params()), whisper_vad_free);
+    if (!voices && !vad) throw std::runtime_error("Could not load the installed voice activity model");
     auto p = whisper_full_default_params(WHISPER_SAMPLING_BEAM_SEARCH);
     p.beam_search.beam_size = 5;
     p.greedy.best_of = 5;
@@ -77,6 +78,11 @@ std::string transcript(const char *modelPath, const char *vadPath, const char *w
     p.vad_params.speech_pad_ms = 400;
     p.vad_params.samples_overlap = 0;
     p.print_progress = p.print_realtime = p.print_timestamps = false;
+    auto remote = p;
+    // Use word-wrapped *segment* times: whisper.cpp remaps these through VAD
+    // into original audio time, whereas its raw token timestamps are compressed.
+    remote.token_timestamps = remote.split_on_word = true;
+    remote.max_len = 1;
     MicEcho echo;
     callrec::TranscriptTurns turns;
     const uint32_t frames = u32(40) / 4;
@@ -86,25 +92,35 @@ std::string transcript(const char *modelPath, const char *vadPath, const char *w
         std::vector<int16_t> stereo(n * 2);
         if (!in.read(reinterpret_cast<char *>(stereo.data()), n * 4)) throw std::runtime_error("Truncated recording");
         left -= n;
-        // Keep the original large-v3-turbo input unchanged. Echo filtering is
-        // for speaker attribution only and never touches the WAV or ASR mix.
-        std::vector<float> mix(std::max<uint32_t>(n, WHISPER_SAMPLE_RATE + 1));
-        for (uint32_t i = 0; i < n; ++i) mix[i] = (stereo[2*i] + stereo[2*i+1]) / 65536.f;
-        auto activity = channelActivity(vad.get(), echo, stereo);
-        if (std::all_of(mix.begin(), mix.end(), [](float v) { return v == 0; })) continue;
-        if (whisper_full(ctx.get(), p, mix.data(), static_cast<int>(mix.size()))) throw std::runtime_error("Whisper transcription failed");
-        const int count = whisper_full_n_segments(ctx.get());
-        if (count) p.language = whisper_lang_str(whisper_full_lang_id(ctx.get()));
-        auto sample = [&](int64_t cs) { return std::clamp<int64_t>(cs * (WHISPER_SAMPLE_RATE / 100), 0, n); };
-        for (int i = 0; i < count; ++i) {
-            std::string line = whisper_full_get_segment_text(ctx.get(), i);
-            auto first = line.find_first_not_of(" \t\r\n");
-            if (first == std::string::npos) continue;
-            auto begin = sample(whisper_full_get_segment_t0(ctx.get(), i));
-            auto end = sample(whisper_full_get_segment_t1(ctx.get(), i));
-            turns.append({(start + begin) / double(WHISPER_SAMPLE_RATE), (start + end) / double(WHISPER_SAMPLE_RATE),
-                          speaker(activity, begin, end), line.substr(first, line.find_last_not_of(" \t\r\n") - first + 1)});
+        std::vector<float> pcm(std::max<uint32_t>(n, WHISPER_SAMPLE_RATE + 1));
+        std::vector<callrec::Segment> segments;
+        Activity activity;
+        if (voices) echo.clean(stereo); // Suppress remote bleed before decoding the mic.
+        for (int ch = 0; ch < (voices ? 2 : 1); ++ch) {
+            for (uint32_t i = 0; i < n; ++i) pcm[i] = voices ? stereo[2*i+ch] / 32768.f
+                                                              : (stereo[2*i] + stereo[2*i+1]) / 65536.f;
+            // Only the attribution pass sees echo-cleaned audio in mixed mode.
+            if (!voices) activity = channelActivity(vad.get(), echo, stereo);
+            if (std::all_of(pcm.begin(), pcm.end(), [](float v) { return v == 0; })) continue;
+            auto &params = ch == 1 ? remote : p;
+            if (whisper_full(ctx.get(), params, pcm.data(), static_cast<int>(pcm.size()))) throw std::runtime_error("Whisper transcription failed");
+            const int count = whisper_full_n_segments(ctx.get());
+            if (count) params.language = whisper_lang_str(whisper_full_lang_id(ctx.get()));
+            auto sample = [&](int64_t cs) { return std::clamp<int64_t>(cs * (WHISPER_SAMPLE_RATE / 100), 0, n); };
+            for (int i = 0; i < count; ++i) {
+                std::string line = whisper_full_get_segment_text(ctx.get(), i);
+                auto first = line.find_first_not_of(" \t\r\n");
+                if (first == std::string::npos) continue;
+                auto begin = sample(whisper_full_get_segment_t0(ctx.get(), i));
+                auto end = sample(whisper_full_get_segment_t1(ctx.get(), i));
+                double a = (start + begin) / double(WHISPER_SAMPLE_RATE), b = (start + end) / double(WHISPER_SAMPLE_RATE);
+                segments.push_back({a, b, voices ? ch : speaker(activity, begin, end),
+                                    line.substr(first, line.find_last_not_of(" \t\r\n") - first + 1),
+                                    ch == 1 ? voices->label(a, b) : 0});
+            }
         }
+        if (voices) std::stable_sort(segments.begin(), segments.end(), [](const auto &a, const auto &b) { return a.start < b.start; });
+        for (const auto &seg : segments) if (!voices || !callrec::repeatsPlayback(seg, segments)) turns.append(seg);
     }
     return turns.finish();
 }
