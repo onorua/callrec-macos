@@ -20,7 +20,9 @@ The installer uses CMake and Swift Package Manager to build whisper.cpp (Metal),
 
 ## Set up transcription
 
-Choose **Install transcription models (875 MB)** in the menu to download Whisper large-v3-turbo Q8 and Silero. For numbered remote speakers, also choose **Install Community-1 models (11 MB)** and enable **Identify remote speakers (Community-1)**. These downloads are explicit; recording, transcription, and diarization do not fetch models or send audio. No Python or ffmpeg is required.
+Open the CallRec menu to see which model sets are installed. Choose **Transcription models** to install Whisper large-v3-turbo Q8 and Silero (875 MB). For numbered remote speakers, also install **Community-1 models** (11 MB) and enable **Identify remote speakers (Community-1)**.
+
+A checkmark and **Installed (Verify)** mean all expected files are present. Select that item to check their hashes and repair damaged files. **Incomplete (Repair)** means files are missing or empty. These downloads are explicit; recording, transcription, and diarization do not fetch models or send audio. No Python or ffmpeg is required.
 
 CallRec verifies each file against its pinned SHA-256 before publishing a complete model set in `~/Library/Application Support/CallRec/Models/`. A failed install leaves any installed set in place. App updates do not replace this folder. To reclaim space, quit and delete it; recordings stay intact.
 
@@ -32,7 +34,7 @@ app="$HOME/Applications/CallRec.app/Contents/MacOS/CallRec" # or /Applications/C
 "$app" install-models community-1 /path/to/speakerkit-coreml
 ```
 
-Omit the source directory to download. Without installed models the WAV stays on disk. After setup, choose **Transcribe recording…** to process it. A successful retry atomically replaces the adjacent `.txt`; an error preserves the previous transcript.
+Omit the source directory to download. Without installed models the WAV stays on disk. Choose **Transcribe recording…** and select the finalized WAV. If Whisper or Silero is missing, choose **Install and Transcribe** to download the models and retry that recording. On success, Finder selects the `.txt` beside the WAV. An error preserves any previous transcript.
 
 ## Record a call
 

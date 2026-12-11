@@ -48,7 +48,22 @@ with tempfile.TemporaryDirectory() as tmp:
     # Explicit Community-1 must not silently fall back or replace previous text.
     asr = models / 'whisper-v1'
     asr.mkdir()
-    for name in ('ggml-large-v3-turbo-q8_0.bin', 'ggml-silero-v5.1.2.bin'):
-        (asr / name).touch()
+    (asr / 'ggml-large-v3-turbo-q8_0.bin').write_bytes(b'fixture')
+    result = run(app, 'transcribe', wav)
+    assert result.returncode and b'Install transcription models' in result.stderr
+    assert txt.read_text() == 'existing transcript'
+    partial = root / 'call.partial.wav'
+    partial.write_bytes(wav.read_bytes())
+    result = run(app, 'transcribe', partial)
+    assert result.returncode and b'unfinished recording' in result.stderr
+    assert not partial.with_suffix('.txt').exists()
+    vad = asr / 'ggml-silero-v5.1.2.bin'
+    vad.touch()
+    result = run(app, 'transcribe', wav)
+    assert result.returncode and b'Install transcription models' in result.stderr
+    vad.write_bytes(b'fixture')
+    # All required Whisper files are now present. A partial Community-1
+    # installation still needs repair, not a failed diarizer invocation.
+    (models / 'community-1-v1').mkdir()
     result = run(app, 'transcribe', '--community-1', wav)
     assert result.returncode and b'Install Community-1' in result.stderr and txt.read_text() == 'existing transcript'

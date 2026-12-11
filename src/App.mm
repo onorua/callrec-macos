@@ -24,14 +24,17 @@ static int status() {
 static NSURL *folder() {
     return [NSFileManager.defaultManager.homeDirectoryForCurrentUser URLByAppendingPathComponent:@"Recordings/calls" isDirectory:YES];
 }
-static NSString *transcribe(NSURL *file, BOOL identify) {
+static NSString *transcribe(NSURL *file, BOOL identify, bool *needsWhisper = nullptr) {
+    if (needsWhisper) *needsWhisper = false;
     if (![file.pathExtension.lowercaseString isEqual:@"wav"]) return @"Expected a CallRec WAV recording";
     if ([file.lastPathComponent.lowercaseString hasSuffix:@".partial.wav"]) return @"Cannot transcribe an unfinished recording";
     NSURL *dir = modelFolder(WhisperSet);
     NSURL *model = [dir URLByAppendingPathComponent:@"ggml-large-v3-turbo-q8_0.bin"];
     NSURL *vad = [dir URLByAppendingPathComponent:@"ggml-silero-v5.1.2.bin"];
-    if (![NSFileManager.defaultManager fileExistsAtPath:model.path] || ![NSFileManager.defaultManager fileExistsAtPath:vad.path])
+    if (modelState(WhisperSet) != ModelState::installed) {
+        if (needsWhisper) *needsWhisper = true;
         return @"Install transcription models, then choose Transcribe recording…";
+    }
     try {
         callrec::Voices voices;
         if (identify) { NSString *err = loadVoices(file, voices); if (err) return err; }
@@ -45,7 +48,7 @@ static NSString *transcribe(NSURL *file, BOOL identify) {
     return nil;
 }
 
-@interface App : NSObject <NSApplicationDelegate>
+@interface App : NSObject <NSApplicationDelegate, NSMenuDelegate>
 @end
 @implementation App {
     NSStatusItem *_item;
@@ -56,7 +59,8 @@ static NSString *transcribe(NSURL *file, BOOL identify) {
     dispatch_queue_t _speech;
     NSSet<NSString *> *_active;
     NSUInteger _generation, _jobs;
-    BOOL _enabled, _looking, _quitting, _installing;
+    BOOL _enabled, _looking, _quitting;
+    NSString *_installing;
 }
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     _sessions = [NSMutableDictionary dictionary]; _retry = [NSMutableDictionary dictionary];
@@ -64,12 +68,12 @@ static NSString *transcribe(NSURL *file, BOOL identify) {
     _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
     _item.button.imagePosition = NSImageOnly;
     _item.menu = [NSMenu new];
+    _item.menu.delegate = self;
     _detail = [_item.menu addItemWithTitle:@"Monitoring off" action:nil keyEquivalent:@""];
     _toggle = [_item.menu addItemWithTitle:@"Enable monitoring" action:@selector(toggle:) keyEquivalent:@""];
     _toggle.target = self;
     for (NSString *set in @[WhisperSet, CommunitySet]) {
-        NSString *title = [set isEqual:WhisperSet] ? @"Install transcription models (875 MB)" : @"Install Community-1 models (11 MB)";
-        NSMenuItem *entry = [_item.menu addItemWithTitle:title action:@selector(setup:) keyEquivalent:@""];
+        NSMenuItem *entry = [_item.menu addItemWithTitle:set action:@selector(setup:) keyEquivalent:@""];
         entry.target = self; entry.representedObject = set;
     }
     NSMenuItem *voices = [_item.menu addItemWithTitle:@"Identify remote speakers (Community-1)" action:@selector(toggleVoices:) keyEquivalent:@""];
@@ -178,21 +182,49 @@ static NSString *transcribe(NSURL *file, BOOL identify) {
         if (problem) {
             self->_retry[key] = @(NSProcessInfo.processInfo.systemUptime + 5);
             [self message:[NSString stringWithFormat:@"%@: %@", label, problem]];
-        } else { [self enqueue:file]; }
+        } else { [self enqueue:file manual:NO]; }
         [self refresh]; [self checkQuit];
     }];
     _sessions[key] = session; [session start]; [self message:[@"Recording: " stringByAppendingString:label]]; [self refresh];
 }
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    for (NSMenuItem *entry in menu.itemArray) {
+        if (entry.action != @selector(setup:)) continue;
+        NSString *set = entry.representedObject;
+        BOOL whisper = [set isEqual:WhisperSet];
+        NSString *name = whisper ? @"Transcription models" : @"Community-1 models";
+        ModelState state = modelState(set);
+        NSString *status;
+        if ([_installing isEqual:set]) status = @"Installing…";
+        else if (state == ModelState::installed) status = @"Installed (Verify)";
+        else if (state == ModelState::incomplete) status = @"Incomplete (Repair)";
+        else status = whisper ? @"Not installed (Install 875 MB)" : @"Not installed (Install 11 MB)";
+        entry.title = [NSString stringWithFormat:@"%@ — %@", name, status];
+        entry.state = state == ModelState::installed ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+}
 - (void)setup:(NSMenuItem *)sender {
-    if (_installing) { [self message:@"Model installation already in progress"]; return; }
-    _installing = YES;
-    NSString *set = sender.representedObject;
+    [self install:sender.representedObject thenTranscribe:nil];
+}
+- (void)install:(NSString *)set thenTranscribe:(NSURL *)file {
+    if (_installing) {
+        NSString *msg = @"Model installation already in progress. Wait for it to finish, then retry.";
+        [self message:msg];
+        if (file) [self showProblem:msg file:file];
+        return;
+    }
+    _installing = set;
+    [self menuNeedsUpdate:_item.menu];
     [self message:[@"Downloading and verifying: " stringByAppendingString:set]];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool {
         NSString *err = installModels(set, nil);
         dispatch_async(dispatch_get_main_queue(), ^{
-            self->_installing = NO;
-            [self message:err ?: [@"Installed: " stringByAppendingString:set]]; [self checkQuit];
+            self->_installing = nil;
+            [self menuNeedsUpdate:self->_item.menu];
+            [self message:err ?: [@"Installed: " stringByAppendingString:set]];
+            if (file && !err) [self enqueue:file manual:YES];
+            if (file && err && !self->_quitting) [self showProblem:err file:file];
+            [self checkQuit];
         });
     }});
 }
@@ -204,21 +236,40 @@ static NSString *transcribe(NSURL *file, BOOL identify) {
 - (void)retryRecording:(id)sender {
     NSOpenPanel *panel = [NSOpenPanel openPanel]; panel.directoryURL = folder();
     panel.allowedContentTypes = @[UTTypeWAV];
-    if ([panel runModal] == NSModalResponseOK) [self enqueue:panel.URL];
+    if ([panel runModal] == NSModalResponseOK) [self enqueue:panel.URL manual:YES];
 }
-- (void)enqueue:(NSURL *)file {
-    if (![NSFileManager.defaultManager fileExistsAtPath:modelFolder(WhisperSet).path]) {
-        [self message:[NSString stringWithFormat:@"Saved %@ — install transcription models, then choose Transcribe recording…", file.lastPathComponent]];
-        return;
-    }
+- (void)showProblem:(NSString *)problem file:(NSURL *)file {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = [@"Could not transcribe " stringByAppendingString:file.lastPathComponent];
+    alert.informativeText = problem;
+    [alert runModal];
+}
+- (void)offerWhisperFor:(NSURL *)file {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"Install transcription models?";
+    alert.informativeText = [NSString stringWithFormat:@"Download 875 MB, then transcribe %@ on this Mac. Your recording stays on disk.", file.lastPathComponent];
+    [alert addButtonWithTitle:@"Install and Transcribe"];
+    [alert addButtonWithTitle:@"Cancel"];
+    if ([alert runModal] == NSAlertFirstButtonReturn) [self install:WhisperSet thenTranscribe:file];
+}
+- (void)enqueue:(NSURL *)file manual:(BOOL)manual {
     BOOL identify = [NSUserDefaults.standardUserDefaults boolForKey:@"community1"];
     ++_jobs; [self message:[@"Transcribing: " stringByAppendingString:file.lastPathComponent]];
+    [self refresh];
     dispatch_async(_speech, ^{ @autoreleasepool {
-        NSString *err = transcribe(file, identify);
+        bool needsWhisper = false;
+        NSString *err = transcribe(file, identify, &needsWhisper);
         dispatch_async(dispatch_get_main_queue(), ^{
             --self->_jobs;
-            [self message:err ?: [@"Transcribed: " stringByAppendingString:file.lastPathComponent]];
-            [self refresh]; [self checkQuit];
+            NSURL *out = [[file URLByDeletingPathExtension] URLByAppendingPathExtension:@"txt"];
+            [self message:err ?: [@"Transcribed: " stringByAppendingString:out.lastPathComponent]];
+            [self refresh];
+            if (manual && !self->_quitting) {
+                if (needsWhisper) [self offerWhisperFor:file];
+                else if (err) [self showProblem:err file:file];
+                else [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[out]];
+            }
+            [self checkQuit];
         });
     }});
 }

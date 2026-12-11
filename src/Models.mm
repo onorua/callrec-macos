@@ -12,6 +12,27 @@ NSURL *modelFolder(NSString *set) {
     return [root URLByAppendingPathComponent:set isDirectory:YES];
 }
 
+// The installer verifies hashes before publication. Menu checks only stat the
+// manifest files, so opening the menu never hashes 875 MB or uses the network.
+ModelState modelState(NSString *set) {
+    NSURL *dir = modelFolder(set);
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:dir.path]) return ModelState::missing;
+    NSURL *manifest = [NSBundle.mainBundle URLForResource:set withExtension:@"txt"];
+    NSString *rows = manifest ? [NSString stringWithContentsOfURL:manifest encoding:NSUTF8StringEncoding error:nil] : nil;
+    NSUInteger files = 0;
+    for (NSString *row in [rows componentsSeparatedByString:@"\n"]) {
+        if (!row.length || [row hasPrefix:@"https://"]) continue;
+        NSArray *fields = [row componentsSeparatedByString:@" "];
+        if (fields.count != 2) return ModelState::incomplete;
+        NSURL *url = [dir URLByAppendingPathComponent:fields.lastObject];
+        NSDictionary *attrs = [fm attributesOfItemAtPath:url.path error:nil];
+        if (![attrs.fileType isEqual:NSFileTypeRegular] || !attrs.fileSize) return ModelState::incomplete;
+        ++files;
+    }
+    return files ? ModelState::installed : ModelState::incomplete;
+}
+
 // The helper's stdout carries either the requested JSON or a failure message.
 // Keep framework diagnostics on inherited stderr, outside the data stream.
 static NSString *runHelper(NSArray<NSString *> *args, NSData **result) {
@@ -41,7 +62,7 @@ NSString *installModels(NSString *set, NSString *source) {
 
 NSString *loadVoices(NSURL *wav, callrec::Voices &voices) {
     NSURL *dir = modelFolder(CommunitySet);
-    if (![NSFileManager.defaultManager fileExistsAtPath:dir.path]) return @"Install Community-1 models before using remote speaker labels";
+    if (modelState(CommunitySet) != ModelState::installed) return @"Install Community-1 models or turn off Identify remote speakers and retry";
     NSData *data = nil;
     NSString *err = runHelper(@[@"diarize", wav.path, dir.path], &data);
     if (err) return err;
